@@ -1,46 +1,163 @@
-# Workflow to ensure whenever a Github PR is submitted, 
-# a JIRA ticket gets created automatically. 
-name: Manual Workflow
+name: Deploy CorpX Documentation
 
-# Controls when the action will run. 
 on:
-  # Triggers the workflow on pull request events but only for the master branch
-  pull_request_target:
-    types: [opened, reopened]
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.gitignore'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'LICENSE'
 
-  # Allows you to run this workflow manually from the Actions tab
+  pull_request:
+    branches:
+      - main
+
   workflow_dispatch:
 
+concurrency:
+  group: corpx-documentation-deployment
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
-  test-transition-issue:
-    name: Convert Github Issue to Jira Issue
+  test:
+    name: Test
     runs-on: ubuntu-latest
+
+    env:
+      URL_CHECKER_TIMEOUT: ${{ vars.URL_CHECKER_TIMEOUT }}
+
     steps:
-    - name: Checkout
-      uses: actions/checkout@master
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Login
-      uses: atlassian/gajira-login@master
-      env:
-        JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
-        JIRA_USER_EMAIL: ${{ secrets.JIRA_USER_EMAIL }}
-        JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
-        
-    - name: Create NEW JIRA ticket
-      id: create
-      uses: atlassian/gajira-create@v2.0.1
-      with:
-        project: CONUPDATE
-        issuetype: Task
-        summary: |
-          Github PR [Assign the ND component]  | Repo: ${{ github.repository }}  | PR# ${{github.event.number}}
-        description: |
-           Repo link: https://github.com/${{ github.repository }}   
-           PR no. ${{ github.event.pull_request.number }} 
-           PR title: ${{ github.event.pull_request.title }}  
-           PR description: ${{ github.event.pull_request.description }}  
-           In addition, please resolve other issues, if any. 
-        fields: '{"components": [{"name":"Github PR"}], "customfield_16449":"https://classroom.udacity.com/", "customfield_16450":"Resolve the PR", "priority":{"id": "4"}}'
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
 
-    - name: Log created issue
-      run: echo "Issue ${{ steps.create.outputs.issue }} was created"
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        run: |
+          if [ ! -d node_modules ]; then
+            npm ci
+          fi
+
+      - name: Run linters
+        run: npm run lint:all
+
+      - name: Run scripts
+        shell: bash
+        run: |
+          for script in script/*.js; do
+            if [ -f "$script" ]; then
+              node "$script" \
+                -t "$URL_CHECKER_TIMEOUT" \
+                -d src/posts
+            fi
+          done
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('package-lock.json') }}
+
+      - name: Install dependencies
+        run: |
+          if [ ! -d node_modules ]; then
+            npm ci
+          fi
+
+      - name: Build production website
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          REPO_NAME="${REPOSITORY#*/}"
+          export PATH_PREFIX="/${REPO_NAME}/"
+          npm run prod
+
+      - name: Upload website artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    needs:
+      - test
+      - build
+
+    if: >-
+      github.event_name != 'pull_request' &&
+      needs.test.result == 'success' &&
+      needs.build.result == 'success'
+
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+      issues: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Download built website
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: ./downloaded-site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Create deployment status issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOYMENT_STATUS: ${{ steps.deployment.outcome }}
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          DATE=$(date -u +%Y-%m-%d)
+
+          if [ "$DEPLOYMENT_STATUS" = "success" ]; then
+            STATUS="succeeded"
+          else
+            STATUS="failed"
+          fi
+
+          gh issue create \
+            --repo "$REPOSITORY" \
+            --title "$DATE - Deployment: $STATUS" \
+            --body "URL: $PAGE_URL"
